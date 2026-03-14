@@ -4,11 +4,20 @@ import { StringEnum } from "@mariozechner/pi-ai";
 import { Text } from "@mariozechner/pi-tui";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 import { getGuidelines, AVAILABLE_MODULES } from "./guidelines.js";
 
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const GLIMPSE_PATH = join(__dirname, "../../../node_modules/glimpseui/src/glimpse.mjs");
+
+// Pre-load morphdom to inline in shellHTML — CDN loads fail in WKWebView
+let MORPHDOM_SRC = "";
+try {
+  MORPHDOM_SRC = readFileSync(join(__dirname, "../../../morphdom.min.js"), "utf8");
+} catch {
+  // Will fall back to CDN in shellHTML
+}
 
 // Shell HTML with a root container — used for streaming.
 // Content is injected via win.send() JS eval, not setHTML(), to avoid full-page flashes.
@@ -51,8 +60,9 @@ body{margin:0;padding:1rem;font-family:system-ui,-apple-system,sans-serif;backgr
     });
   };
 </script>
-<script src="https://cdn.jsdelivr.net/npm/morphdom@2.7.4/dist/morphdom-umd.min.js"
-  onload="window._morphReady=true;if(window._pending){window._setContent(window._pending);window._pending=null;}"></script>
+${MORPHDOM_SRC
+  ? `<script>${MORPHDOM_SRC}<\/script>\n<script>window._morphReady=true;if(window._pending){window._setContent(window._pending);window._pending=null;}<\/script>`
+  : `<script src="https://cdn.jsdelivr.net/npm/morphdom@2.7.4/dist/morphdom-umd.min.js"\n  onload="window._morphReady=true;if(window._pending){window._setContent(window._pending);window._pending=null;}"><\/script>`}
 </body></html>`;
 }
 
@@ -237,7 +247,8 @@ export default function (pi: ExtensionAPI) {
       "Use for flowcharts, dashboards, forms, calculators, data tables, games, illustrations, or any visual content. " +
       "The HTML is rendered in a native WKWebView with full CSS/JS support including Canvas and CDN libraries. " +
       "The page gets a window.glimpse.send(data) bridge to send JSON data back to the agent. " +
-      "IMPORTANT: Call visualize_read_me once before your first show_widget call.",
+      "IMPORTANT: Call visualize_read_me once before your first show_widget call. " +
+      "Use static: true for display-only content that doesn't need callbacks.",
     promptSnippet: "Render interactive HTML/SVG widgets in a native macOS window (WKWebView). Supports full CSS, JS, Canvas, Chart.js.",
     promptGuidelines: [
       "Use show_widget when the user asks for visual content: charts, diagrams, interactive explainers, UI mockups, art.",
@@ -248,6 +259,8 @@ export default function (pi: ExtensionAPI) {
       "Keep widgets focused and appropriately sized. Default is 800x600 but adjust to fit content.",
       "For interactive explainers: sliders, live calculations, Chart.js charts.",
       "For SVG: start code with <svg> tag, it will be auto-detected.",
+      "Use static: true for display-only widgets (dashboards, cheat sheets, diagrams) — resolves immediately so you can keep working.",
+      "Use static: false (default) for interactive widgets that need window.glimpse.send() callbacks.",
       "Be concise in your responses",
     ],
     parameters: Type.Object({
@@ -265,6 +278,7 @@ export default function (pi: ExtensionAPI) {
       width: Type.Optional(Type.Number({ description: "Window width in pixels. Default: 800." })),
       height: Type.Optional(Type.Number({ description: "Window height in pixels. Default: 600." })),
       floating: Type.Optional(Type.Boolean({ description: "Keep window always on top. Default: false." })),
+      static: Type.Optional(Type.Boolean({ description: "Static display mode: resolve immediately without waiting for user interaction. Use for display-only widgets (dashboards, cheat sheets, diagrams). Default: false (interactive — waits for window.glimpse.send() or close)." })),
     }),
 
     async execute(_toolCallId, params, signal) {
@@ -299,6 +313,22 @@ export default function (pi: ExtensionAPI) {
           floating: params.floating ?? false,
         });
         activeWindows.push(win);
+      }
+
+      // Static mode: resolve immediately, window stays open independently
+      if (params.static) {
+        win.on("closed", () => {
+          activeWindows = activeWindows.filter((w) => w !== win);
+        });
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Widget "${title}" displayed (${width}×${height}, static mode). Window stays open independently.`,
+            },
+          ],
+          details: { title: params.title, width, height, isSVG, static: true },
+        };
       }
 
       return new Promise<any>((resolve) => {
